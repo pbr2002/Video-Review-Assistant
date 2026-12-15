@@ -2,6 +2,10 @@
 
 A Python desktop application for Excel-based video review workflows, built with Tkinter and openpyxl. It helps reviewers open video links, record decisions and rejection reasons, save results back to the workbook, and resume from the next unreviewed item.
 
+![视频审核助手主界面，显示审核进度、通过率及当前作品信息](docs/screenshots/overview.png)
+
+*Sample data · 示例数据 — 75 of 120 videos approved (62.5%). [查看不通过原因列表](docs/screenshots/reasons.png)*
+
 ## What I built
 
 - Designed a review interface that reads spreadsheet rows and opens the corresponding video links in a browser.
@@ -155,6 +159,8 @@ python3 review_excel_gui.py
 #### ❌ 审核不通过（推荐方式）
 
 在右侧点击“选择原因…”展开列表，长文字会自动换行。按 Esc 或点击“取消”可返回。
+
+![选择不通过原因时，左侧仍可查看当前作品，右侧显示可滚动的原因列表](docs/screenshots/reasons.png)
 
 ```
 选择原因 → 自动保存 → 自动跳转下一条

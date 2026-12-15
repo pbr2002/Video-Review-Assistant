@@ -3,3 +3,9 @@
 .idea/
 __pycache__/
 *.pyc
+dist/
+*.log
+*.xlsx
+*.xlsm
+assets/*.icns
+pass-rate-ui.patch

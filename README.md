@@ -17,8 +17,9 @@ Install `openpyxl` (version 3.0.10 or later, below 3.2) and run `python3 review_
 
 ---
 
-# Video-Review-Assistant
-# 🎬 视频审核助手（Tkinter GUI）
+# 视频审核助手
+
+一个面向 macOS 的桌面视频审核工具，支持 Excel 批量审核、自动保存和通过率统计。
 
 一个基于 **Python + Tkinter + openpyxl** 的轻量级人工视频审核工具，支持从 Excel 批量加载视频链接，并快速进行审核标记。
 
@@ -36,6 +37,7 @@ Install `openpyxl` (version 3.0.10 or later, below 3.2) and run `python3 review_
 * 💾 每条审核后自动保存（支持断点续跑）
 * ⏭️ 自动跳过已审核记录
 * 🧠 智能解析 Excel 超链接（含 HYPERLINK）
+* 📈 显示审核通过率：审核通过数 ÷ 总记录数
 
 ---
 
@@ -86,15 +88,35 @@ Install `openpyxl` (version 3.0.10 or later, below 3.2) and run `python3 review_
 
 ---
 
-## 🛠️ 安装与运行
+## 🛠️ macOS 软件版
+
+应用名称：**视频审核助手**。图标以电影胶片丝带和勾形构成，使用紫蓝、珊瑚与薄荷绿配色；输入框和内容分区采用更明显的圆角设计。
+
+在项目目录运行：
+
+```bash
+./macos/build_app.sh
+```
+
+生成的应用位于：
+
+```text
+dist/视频审核助手.app
+```
+
+双击即可打开，也可以从 Finder 拖到“应用程序”文件夹。当前本机版使用 `/opt/anaconda3/envs/video-review` 中的 Python 运行时；换到另一台 Mac 前，需要同时调整 macos/build_app.sh 和 macos/launcher.m 中的 Python 3.11 环境路径并重新构建。
+
+## 🛠️ 源码运行
 
 ### 1️⃣ 安装依赖
 
 ```bash
-pip install openpyxl>=3.0.10,<3.2
+pip install -r requirements.txt
 ```
 
 （Tkinter 为 Python 内置，一般无需安装）
+
+如果缺少 `openpyxl`，程序仍可打开界面，但加载 Excel 前需先安装依赖。
 
 ---
 
@@ -113,7 +135,7 @@ python3 review_excel_gui.py
 点击：
 
 ```
-选择文件 → 加载并开始
+选择文件 → 开始审核
 ```
 
 ---
@@ -132,7 +154,7 @@ python3 review_excel_gui.py
 
 #### ❌ 审核不通过（推荐方式）
 
-👉 直接在下拉框中选择原因：
+在右侧点击“选择原因…”展开列表，长文字会自动换行。按 Esc 或点击“取消”可返回。
 
 ```
 选择原因 → 自动保存 → 自动跳转下一条
@@ -171,8 +193,10 @@ python3 review_excel_gui.py
 
 ### ✔ UI 优化
 
-* 当前行号高亮显示（顶部 + 标题）
-* 状态提示实时更新
+* 增加总记录、已审核、通过、不通过和通过率统计卡片
+* 通过率按“审核通过数 ÷ 总记录数”计算，显示为百分比
+* 加载表格和每次保存后自动刷新统计
+* 使用 macOS 风格的圆角分区、圆角输入框、清晰层级和高对比按钮文字
 * 自动刷新后再打开浏览器（避免 UI 卡顿）
 
 ---
@@ -188,7 +212,6 @@ python3 review_excel_gui.py
 ## 📈 后续可扩展（TODO）
 
 * ⌨️ 快捷键支持（1=通过 / 2=不通过）
-* 📊 审核统计（通过率/数量）
 * 🔄 批量预加载视频
 * 🌐 多线程优化浏览器打开
 * 🧾 审核日志导出

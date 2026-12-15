@@ -6,7 +6,7 @@
 兼容：macOS / Python 3.11
 
 本版优化：
-1. 选择 Excel 文件后弹窗提示
+1. 选择 Excel 文件后在窗口底部显示状态
 2. 当前行号更明显（顶部 banner + 窗口标题）
 3. 加载新记录时先刷新 GUI，再自动打开链接
 4. 选择“不通过原因”后，直接自动判定为“审核不通过”
@@ -17,6 +17,7 @@
 import re
 import sys
 import logging
+import math
 import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,11 +25,20 @@ from typing import Any, Dict, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 
-from openpyxl import load_workbook
-from openpyxl.workbook.workbook import Workbook
-from openpyxl.worksheet.worksheet import Worksheet
+try:
+    from openpyxl import load_workbook
+    from openpyxl.workbook.workbook import Workbook
+    from openpyxl.worksheet.worksheet import Worksheet
+except ImportError:
+    load_workbook = None
+
+    class Workbook:  # type: ignore[no-redef]
+        pass
+
+    class Worksheet:  # type: ignore[no-redef]
+        pass
 
 #这些是全局配置，规定默认工作表、Excel 关键列名、审核结果枚举值和不通过原因白名单。
 DEFAULT_SHEET_NAME = "Sheet1"
@@ -194,6 +204,12 @@ def is_probably_url(url: str) -> bool:
 
 #打开 Excel 文件和指定工作表；如果文件不存在、被占用、工作表不存在，就报错
 def load_workbook_and_sheet(excel_path: Path, sheet_name: str) -> Tuple[Workbook, Worksheet]:
+    if load_workbook is None:
+        raise RuntimeError(
+            "当前 Python 环境未安装 openpyxl，无法读取 Excel。\n"
+            "请在项目目录运行：python3 -m pip install -r requirements.txt"
+        )
+
     if not excel_path.exists():
         raise FileNotFoundError("Excel 文件不存在：{0}".format(excel_path))
 
@@ -271,6 +287,41 @@ def get_row_data(ws: Worksheet, row_idx: int, column_map: Dict[str, int]) -> Row
         current_review_result=current_review_result,
         current_reason=current_reason,
     )
+
+
+def calculate_review_stats(
+    ws: Worksheet,
+    header_row_idx: int,
+    column_map: Dict[str, int],
+) -> Dict[str, int]:
+    """统计工作表中的记录数，以及已审核、通过和不通过数量。"""
+    stats = {"total": 0, "reviewed": 0, "passed": 0, "failed": 0}
+    relevant_fields = [COL_VIDEO_ID, COL_VIDEO_URL, COL_PLATFORM, COL_REVIEW_RESULT, COL_REASON]
+
+    for row_idx in range(header_row_idx + 1, ws.max_row + 1):
+        has_record = False
+        for field in relevant_fields:
+            column_idx = column_map.get(field)
+            if column_idx is None:
+                continue
+            cell = ws.cell(row=row_idx, column=column_idx)
+            value = extract_url_from_cell(cell) if field == COL_VIDEO_URL else safe_str(cell.value)
+            if value:
+                has_record = True
+                break
+
+        if not has_record:
+            continue
+
+        stats["total"] += 1
+        result = safe_str(ws.cell(row=row_idx, column=column_map[COL_REVIEW_RESULT]).value)
+        if result == REVIEW_PASS:
+            stats["passed"] += 1
+        elif result == REVIEW_FAIL:
+            stats["failed"] += 1
+
+    stats["reviewed"] = stats["passed"] + stats["failed"]
+    return stats
 
 #从开始位置往后找第一条“还没审核”的记录。
 def get_next_unreviewed_row(
@@ -376,13 +427,157 @@ def maybe_open_url(video_url: str) -> Tuple[bool, str]:
         return False, "自动打开浏览器失败：{0}".format(exc)
 
 #这是全程序最重要的类。你可以把它理解成“界面 + 主流程控制器”。它既保存当前状态，也响应按钮和下拉框事件。
+class RoundedPanel(tk.Frame):
+    """A lightweight rounded surface drawn on a canvas behind normal Tk children."""
+
+    def __init__(
+        self,
+        parent,
+        *,
+        background,
+        surface,
+        border=None,
+        radius=24,
+        border_width=1,
+        **kwargs,
+    ):
+        super().__init__(parent, bg=background, bd=0, highlightthickness=0, **kwargs)
+        self._surface = surface
+        self._border = border or surface
+        self._radius = radius
+        self._border_width = border_width
+        self._canvas = tk.Canvas(
+            self,
+            bg=background,
+            bd=0,
+            highlightthickness=0,
+            takefocus=0,
+        )
+        self._canvas.place(x=0, y=0, relwidth=1, relheight=1)
+        self.bind("<Configure>", self._draw_surface, add="+")
+
+    def _draw_surface(self, _event=None):
+        width = self.winfo_width()
+        height = self.winfo_height()
+        if width < 2 or height < 2:
+            return
+
+        radius = min(self._radius, width / 2, height / 2)
+        steps = 8
+        corners = (
+            (width - radius, radius, -90),
+            (width - radius, height - radius, 0),
+            (radius, height - radius, 90),
+            (radius, radius, 180),
+        )
+        points = []
+        for center_x, center_y, start_angle in corners:
+            for step in range(steps + 1):
+                angle = (start_angle + 90 * step / steps) * math.pi / 180
+                points.extend(
+                    (
+                        center_x + radius * math.cos(angle),
+                        center_y + radius * math.sin(angle),
+                    )
+                )
+
+        self._canvas.delete("surface")
+        self._canvas.create_polygon(
+            *points,
+            fill=self._surface,
+            outline=self._border,
+            width=self._border_width,
+            smooth=True,
+            splinesteps=24,
+            tags="surface",
+        )
+
+
+class RoundedEntry(tk.Frame):
+    """Borderless native text field inset into a soft rounded outline."""
+
+    def __init__(self, parent, *, textvariable=None, width=None, foreground="#1c1c1e"):
+        surface = getattr(parent, "_surface", parent.cget("bg"))
+        super().__init__(parent, bg=surface, bd=0, highlightthickness=0)
+        self._surface = surface
+        self._border = "#ded5ef"
+        self._canvas = tk.Canvas(
+            self,
+            bg=surface,
+            bd=0,
+            highlightthickness=0,
+            takefocus=0,
+        )
+        self._canvas.place(x=0, y=0, relwidth=1, relheight=1)
+        self.entry = tk.Entry(
+            self,
+            textvariable=textvariable,
+            width=width,
+            bg=surface,
+            fg=foreground,
+            insertbackground=foreground,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=("TkDefaultFont", 11),
+        )
+        self.entry.pack(fill="both", expand=True, padx=13, pady=7)
+        self.bind("<Configure>", self._draw_surface, add="+")
+        self.entry.bind("<FocusIn>", self._draw_surface, add="+")
+        self.entry.bind("<FocusOut>", self._draw_surface, add="+")
+
+    def _draw_surface(self, _event=None):
+        width = self.winfo_width()
+        height = self.winfo_height()
+        if width < 2 or height < 2:
+            return
+
+        radius = min(12, width / 2, height / 2)
+        steps = 8
+        corners = (
+            (width - radius - 1, radius + 1, -90),
+            (width - radius - 1, height - radius - 1, 0),
+            (radius + 1, height - radius - 1, 90),
+            (radius + 1, radius + 1, 180),
+        )
+        points = []
+        for center_x, center_y, start_angle in corners:
+            for step in range(steps + 1):
+                angle = (start_angle + 90 * step / steps) * math.pi / 180
+                points.extend((center_x + radius * math.cos(angle), center_y + radius * math.sin(angle)))
+
+        self._canvas.delete("surface")
+        self._canvas.create_polygon(
+            *points,
+            fill=self._surface,
+            outline="#8c75c4" if self.focus_get() == self.entry else self._border,
+            width=1,
+            smooth=True,
+            splinesteps=16,
+            tags="surface",
+        )
+
+
 class ReviewApp:
     #初始化窗口、各种状态变量，以及当前工作簿/当前行这些核心对象。
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("视频审核助手（GUI 预览版）")
-        self.root.geometry("1100x720")
-        self.root.minsize(980, 620)
+        self.root.title("视频审核助手")
+        self.root.geometry("1180x860")
+        self.root.minsize(1040, 760)
+
+        icon_dir = Path(__file__).resolve().parent / "assets" / "video_review.iconset"
+        icon_path = icon_dir / "icon_32x32.png"
+        self._header_icon = None
+        if icon_path.exists():
+            try:
+                self._header_icon = tk.PhotoImage(master=self.root, file=str(icon_path))
+                # Aqua's iconphoto replaces the Dock icon. Let the bundle's ICNS
+                # provide the right resolution for Dock magnification and Retina.
+                if self.root.tk.call("tk", "windowingsystem") != "aqua":
+                    self.root.iconphoto(True, self._header_icon)
+            except tk.TclError:
+                self._header_icon = None
 
         self.workbook = None            # type: Optional[Workbook]
         self.worksheet = None           # type: Optional[Worksheet]
@@ -407,44 +602,153 @@ class ReviewApp:
         self.current_reason_var = tk.StringVar(value="-")
         self.progress_var = tk.StringVar(value="未加载文件")
         self.status_var = tk.StringVar(value="请先选择 Excel 文件")
+        self.total_records_var = tk.StringVar(value="0")
+        self.reviewed_records_var = tk.StringVar(value="0")
+        self.passed_records_var = tk.StringVar(value="0")
+        self.failed_records_var = tk.StringVar(value="0")
+        self.pass_rate_var = tk.StringVar(value="0.0%")
+        self.review_progress_value = tk.DoubleVar(value=0.0)
 
         self.reason_var = tk.StringVar(value="")
         self._is_loading_reason = False
 
-        self.BG = "#f5f5f5"
-        self.FG = "#111111"
+        self.BG = "#f5f3f8"
+        self.FG = "#211f26"
         self.PANEL_BG = "#ffffff"
+        self.MUTED = "#696570"
+        self.BORDER = "#e5e1e9"
+        self.PRIMARY = "#6650a4"
+        self.SUCCESS = "#16836b"
+        self.DANGER = "#c83c4a"
+
+        self.style = ttk.Style(self.root)
+        self.style.theme_use("clam")
+        self._control_images = []
+        self._configure_controls()
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
+    def _control_tile(self, size, radius, fill, border=None):
+        """Draw a small rounded image with softened edges for ttk to stretch."""
+        image = tk.PhotoImage(master=self.root, width=size, height=size)
+        surface_rgb = self.root.winfo_rgb(self.PANEL_BG)
+        fill_rgb = self.root.winfo_rgb(fill)
+        border_rgb = self.root.winfo_rgb(border or fill)
+        center = size / 2
+        rows = []
+        for y in range(size):
+            row = []
+            for x in range(size):
+                dx = max(0, abs(x + 0.5 - center) - (center - radius))
+                dy = max(0, abs(y + 0.5 - center) - (center - radius))
+                distance = math.hypot(dx, dy)
+                opacity = min(1, max(0, radius - distance + 0.5))
+                inner = min(1, max(0, radius - distance - 0.5))
+                rgb = (
+                    round((outside * (1 - opacity) + edge * (opacity - inner) + inside * inner) / 257)
+                    for outside, edge, inside in zip(surface_rgb, border_rgb, fill_rgb)
+                )
+                row.append("#%02x%02x%02x" % tuple(rgb))
+            rows.append("{" + " ".join(row) + "}")
+        image.put(" ".join(rows))
+        self._control_images.append(image)
+        return image
+
+    def _configure_controls(self):
+        styles = (
+            ("Review.TButton", "#f0ebfa", "#e6dcf7", "#d8caef", "#4f397d", "normal"),
+            ("Review.Primary.TButton", "#60469c", "#523884", "#432b72", "#ffffff", "bold"),
+        )
+        for name, fill, hover, press, foreground, weight in styles:
+            element = name + ".surface"
+            self.style.element_create(
+                element, "image", self._control_tile(34, 13, fill),
+                ("pressed", self._control_tile(34, 13, press)),
+                ("focus", self._control_tile(34, 13, hover, "#967ec3")),
+                ("active", self._control_tile(34, 13, hover)),
+                border=13, padding=0, sticky="nsew",
+            )
+            self.style.layout(name, [(element, {"sticky": "nsew", "children": [
+                ("Button.padding", {"sticky": "nsew", "children": [
+                    ("Button.label", {"sticky": "nsew"}),
+                ]}),
+            ]})])
+            self.style.configure(name, font=("TkDefaultFont", 11, weight), padding=(16, 8),
+                                 foreground=foreground, background=fill)
+            self.style.map(name, foreground=[("!disabled", foreground)])
+
+        unchecked = self._control_tile(16, 5, "#ffffff", "#a18bbf")
+        checked = self._control_tile(16, 5, self.PRIMARY)
+        for x, y in ((4, 7), (5, 8), (6, 9), (7, 8), (8, 7), (9, 6), (10, 5)):
+            checked.put("#ffffff", to=(x, y, x + 2, y + 2))
+        self.style.element_create(
+            "Review.Checkbutton.indicator", "image", unchecked,
+            ("selected", checked), padding=(0, 0, 6, 0),
+        )
+        self.style.layout("Review.TCheckbutton", [
+            ("Checkbutton.padding", {"sticky": "nsew", "children": [
+                ("Review.Checkbutton.indicator", {"side": "left"}),
+                ("Checkbutton.focus", {"side": "left", "children": [
+                    ("Checkbutton.label", {"sticky": "w"}),
+                ]}),
+            ]}),
+        ])
+        self.style.configure("Review.TCheckbutton", background=self.PANEL_BG,
+                             foreground=self.FG, font=("TkDefaultFont", 10), padding=2)
+        self.style.map("Review.TCheckbutton", background=[("!disabled", self.PANEL_BG)])
+
+        arrow = tk.PhotoImage(master=self.root, width=26, height=16)
+        for x, y in ((5, 5), (6, 6), (7, 7), (8, 8), (9, 7), (10, 6), (11, 5)):
+            arrow.put(self.PRIMARY, to=(x, y, x + 2, y + 2))
+        self._control_images.append(arrow)
+        self.style.element_create("Review.Picker.arrow", "image", arrow, sticky="e")
+        self.style.element_create(
+            "Review.Picker.field", "image", self._control_tile(34, 13, "#ffffff", "#ded5ef"),
+            ("focus", self._control_tile(34, 13, "#ffffff", "#8c75c4")),
+            ("active", self._control_tile(34, 13, "#f4effb", "#ded5ef")),
+            border=13, padding=0, sticky="nsew",
+        )
+        self.style.layout("Review.Picker.TButton", [
+            ("Review.Picker.field", {"sticky": "nsew", "children": [
+                ("Review.Picker.arrow", {"side": "right", "sticky": "e"}),
+                ("Button.padding", {"sticky": "nsew", "children": [
+                    ("Button.label", {"sticky": "w"}),
+                ]}),
+            ]}),
+        ])
+        self.style.configure("Review.Picker.TButton", font=("TkDefaultFont", 11),
+                             padding=(12, 7), foreground="#594679")
+        self.style.layout("Review.Vertical.TScrollbar", [
+            ("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+                ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "ns"}),
+            ]}),
+        ])
+        self.style.configure(
+            "Review.Vertical.TScrollbar", troughcolor="#f6f1fa", background="#c6b5e3",
+            bordercolor="#f6f1fa", lightcolor="#c6b5e3", darkcolor="#c6b5e3",
+            gripcount=0, width=8,
+        )
+        self.style.map("Review.Vertical.TScrollbar", background=[("active", "#a38acb")])
+
     def _make_entry(self, parent, textvariable=None, width=None):
-        entry = tk.Entry(
+        return RoundedEntry(
             parent,
             textvariable=textvariable,
             width=width,
-            bg="white",
-            fg="black",
-            insertbackground="black",
-            relief="solid",
-            bd=1,
+            foreground=self.FG,
         )
-        return entry
 
-    def _make_button(self, parent, text, command, width=None):
-        btn = tk.Button(
+    def _make_button(self, parent, text, command, width=None, kind="neutral"):
+        style = "Review.Primary.TButton" if kind == "primary" else "Review.TButton"
+        return ttk.Button(
             parent,
             text=text,
             command=command,
-            bg="#ffffff",
-            fg="#111111",
-            relief="raised",
-            bd=1,
-            padx=8,
-            pady=4,
             width=width,
+            cursor="pointinghand",
+            style=style,
         )
-        return btn
 
     def _make_value_label(self, parent, textvariable, wraplength=None, justify="left", font=None):
         lbl = tk.Label(
@@ -455,228 +759,494 @@ class ReviewApp:
             anchor="w",
             justify=justify,
             wraplength=wraplength,
-            font=font,
+            font=font or ("TkDefaultFont", 10),
         )
         return lbl
-    #把整个界面搭出来：文件选择区、参数区、当前记录区、操作区、状态栏。
+
+    def _make_stat(self, parent, column, title, value_var, accent):
+        stat = tk.Frame(parent, bg=self.PANEL_BG)
+        stat.grid(row=0, column=column, sticky="nsew", padx=17, pady=12)
+        stat.columnconfigure(0, weight=1)
+        tk.Label(
+            stat,
+            text=title,
+            bg=self.PANEL_BG,
+            fg=self.MUTED,
+            anchor="w",
+            font=("TkDefaultFont", 10),
+        ).grid(row=0, column=0, sticky="w")
+        tk.Label(
+            stat,
+            textvariable=value_var,
+            bg=self.PANEL_BG,
+            fg=accent,
+            anchor="w",
+            font=("TkDefaultFont", 21, "bold"),
+        ).grid(row=1, column=0, sticky="w", pady=(3, 0))
+        return stat
+
+    #使用 macOS 原生控件、宽松留白和少量圆角分组，避免每个区域都像独立卡片。
     def _build_ui(self) -> None:
         self.root.configure(bg=self.BG)
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(3, weight=1)
 
-        top = tk.Frame(self.root, bg=self.BG, padx=12, pady=12)
-        top.grid(row=0, column=0, sticky="ew")
-        top.columnconfigure(1, weight=1)
+        header = tk.Frame(self.root, bg=self.BG)
+        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(16, 11))
+        header.columnconfigure(1, weight=1)
+        if self._header_icon is not None:
+            tk.Label(header, image=self._header_icon, bg=self.BG).grid(
+                row=0, column=0, rowspan=2, sticky="w", padx=(0, 12)
+            )
+        tk.Label(
+            header,
+            text="视频审核助手",
+            bg=self.BG,
+            fg=self.FG,
+            anchor="w",
+            font=("TkDefaultFont", 20, "bold"),
+        ).grid(row=0, column=1, sticky="w")
+        tk.Label(
+            header,
+            text="管理 Excel 审核任务，实时查看通过率",
+            bg=self.BG,
+            fg=self.MUTED,
+            anchor="w",
+            font=("TkDefaultFont", 11),
+        ).grid(row=1, column=1, sticky="w", pady=(2, 0))
 
-        tk.Label(top, text="Excel 文件：", bg=self.BG, fg=self.FG).grid(
-            row=0, column=0, sticky="w", padx=(0, 8)
+        file_panel = RoundedPanel(
+            self.root,
+            background=self.BG,
+            surface=self.PANEL_BG,
+            border=self.BORDER,
+            radius=34,
+            padx=0,
+            pady=0,
         )
-        self._make_entry(top, textvariable=self.file_path_var).grid(
-            row=0, column=1, sticky="ew"
+        file_panel.grid(row=1, column=0, sticky="ew", padx=24, pady=(0, 10))
+        file_panel.columnconfigure(0, weight=1)
+
+        tk.Label(
+            file_panel,
+            text="审核工作簿",
+            bg=self.PANEL_BG,
+            fg=self.FG,
+            anchor="w",
+            font=("TkDefaultFont", 13, "bold"),
+        ).grid(row=0, column=0, columnspan=3, sticky="w", padx=22, pady=(15, 10))
+
+        self._make_entry(file_panel, textvariable=self.file_path_var).grid(
+            row=1, column=0, sticky="ew", padx=(22, 0)
         )
-        self._make_button(top, "选择文件", self.choose_file).grid(
-            row=0, column=2, padx=(8, 0)
+        self._make_button(file_panel, "选择文件…", self.choose_file).grid(
+            row=1, column=1, padx=(10, 7)
         )
-        self._make_button(top, "加载并开始", self.start_review).grid(
-            row=0, column=3, padx=(8, 0)
+        start_button = self._make_button(
+            file_panel, "开始审核", self.start_review, kind="primary"
+        )
+        start_button.grid(row=1, column=2, padx=(7, 22))
+
+        options = tk.Frame(file_panel, bg=self.PANEL_BG)
+        options.grid(row=2, column=0, columnspan=3, sticky="ew", padx=22, pady=(12, 0))
+
+        tk.Label(
+            options,
+            text="工作表",
+            bg=self.PANEL_BG,
+            fg=self.MUTED,
+            font=("TkDefaultFont", 10),
+        ).grid(row=0, column=0, sticky="w")
+        self._make_entry(options, textvariable=self.sheet_name_var, width=14).grid(
+            row=0, column=1, sticky="w", padx=(7, 18)
         )
 
         tk.Label(
-            top,
-            textvariable=self.selected_file_name_var,
-            bg=self.BG,
-            fg="#555555",
-            anchor="w",
-        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(8, 0))
-
-        option = tk.Frame(self.root, bg=self.BG, padx=12, pady=8)
-        option.grid(row=1, column=0, sticky="ew")
-        option.grid_columnconfigure(7, weight=1)
-
-        tk.Label(option, text="工作表：", bg=self.BG, fg=self.FG).grid(
-            row=0, column=0, sticky="w"
-        )
-        self._make_entry(option, textvariable=self.sheet_name_var, width=12).grid(
-            row=0, column=1, sticky="w", padx=(4, 12)
+            options,
+            text="起始行",
+            bg=self.PANEL_BG,
+            fg=self.MUTED,
+            font=("TkDefaultFont", 10),
+        ).grid(row=0, column=2, sticky="w")
+        self._make_entry(options, textvariable=self.start_row_var, width=8).grid(
+            row=0, column=3, sticky="w", padx=(7, 18)
         )
 
-        tk.Label(option, text="起始行：", bg=self.BG, fg=self.FG).grid(
-            row=0, column=2, sticky="w"
-        )
-        self._make_entry(option, textvariable=self.start_row_var, width=10).grid(
-            row=0, column=3, sticky="w", padx=(4, 12)
-        )
-
-        tk.Checkbutton(
-            option,
+        ttk.Checkbutton(
+            options,
             text="跳过已审核行",
             variable=self.skip_reviewed_var,
-            bg=self.BG,
-            fg=self.FG,
-            activebackground=self.BG,
-            activeforeground=self.FG,
-            selectcolor="white",
-        ).grid(row=0, column=4, sticky="w", padx=(0, 12))
+            style="Review.TCheckbutton",
+        ).grid(row=0, column=4, sticky="w", padx=(0, 18))
 
-        tk.Checkbutton(
-            option,
+        ttk.Checkbutton(
+            options,
             text="进入新记录时自动打开链接",
             variable=self.auto_open_next_var,
-            bg=self.BG,
-            fg=self.FG,
-            activebackground=self.BG,
-            activeforeground=self.FG,
-            selectcolor="white",
-        ).grid(row=0, column=5, sticky="w", padx=(0, 12))
-
-        banner = tk.Frame(self.root, bg="#ffffff", bd=1, relief="solid", padx=12, pady=10)
-        banner.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 8))
-        banner.columnconfigure(0, weight=1)
+            style="Review.TCheckbutton",
+        ).grid(row=0, column=5, sticky="w")
 
         tk.Label(
-            banner,
-            textvariable=self.current_row_banner_var,
-            bg="#ffffff",
-            fg="#111111",
-            anchor="w",
-            font=("Arial", 14, "bold"),
-        ).grid(row=0, column=0, sticky="w")
-
-        info = tk.LabelFrame(
-            self.root,
-            text="当前记录",
+            file_panel,
+            textvariable=self.selected_file_name_var,
             bg=self.PANEL_BG,
-            fg=self.FG,
-            padx=12,
-            pady=12,
-            bd=1,
-            relief="solid",
+            fg=self.MUTED,
+            anchor="w",
+            font=("TkDefaultFont", 10),
+        ).grid(row=3, column=0, columnspan=3, sticky="w", padx=22, pady=(10, 15))
+
+        stats_panel = RoundedPanel(
+            self.root,
+            background=self.BG,
+            surface=self.PANEL_BG,
+            border=self.BORDER,
+            radius=34,
+            padx=0,
+            pady=0,
         )
-        info.grid(row=3, column=0, sticky="nsew", padx=12, pady=(0, 8))
+        stats_panel.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 10))
+        for column in range(5):
+            stats_panel.columnconfigure(column, weight=1, uniform="stats")
+
+        stat_cards = [
+            ("总记录", self.total_records_var, self.PRIMARY),
+            ("已审核", self.reviewed_records_var, "#5b6475"),
+            ("审核通过", self.passed_records_var, self.SUCCESS),
+            ("审核不通过", self.failed_records_var, self.DANGER),
+            ("通过率", self.pass_rate_var, "#7047c4"),
+        ]
+        for column, (title, value_var, accent) in enumerate(stat_cards):
+            self._make_stat(stats_panel, column, title, value_var, accent)
+            if column:
+                tk.Frame(stats_panel, bg=self.BORDER, width=1, height=38).place(
+                    relx=column / 5, rely=0.5, anchor="center"
+                )
+
+        main_area = tk.Frame(self.root, bg=self.BG)
+        main_area.grid(row=3, column=0, sticky="nsew", padx=24, pady=(0, 8))
+        main_area.columnconfigure(0, weight=3, uniform="main")
+        main_area.columnconfigure(1, weight=2, uniform="main")
+        main_area.rowconfigure(0, weight=1)
+
+        info = RoundedPanel(
+            main_area,
+            background=self.BG,
+            surface=self.PANEL_BG,
+            border=self.BORDER,
+            radius=34,
+            padx=0,
+            pady=0,
+        )
+        info.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
         info.columnconfigure(1, weight=1)
 
-        tk.Label(info, text="当前行号：", bg=self.PANEL_BG, fg=self.FG).grid(
-            row=0, column=0, sticky="nw", pady=4
-        )
-        self._make_value_label(info, self.row_idx_var).grid(
-            row=0, column=1, sticky="nw", pady=4
-        )
-
-        tk.Label(info, text="视频ID：", bg=self.PANEL_BG, fg=self.FG).grid(
-            row=1, column=0, sticky="nw", pady=4
-        )
-        self._make_value_label(info, self.video_id_var).grid(
-            row=1, column=1, sticky="nw", pady=4
-        )
-
-        tk.Label(info, text="平台：", bg=self.PANEL_BG, fg=self.FG).grid(
-            row=2, column=0, sticky="nw", pady=4
-        )
-        self._make_value_label(info, self.platform_var).grid(
-            row=2, column=1, sticky="nw", pady=4
-        )
-
-        tk.Label(info, text="视频链接：", bg=self.PANEL_BG, fg=self.FG).grid(
-            row=3, column=0, sticky="nw", pady=4
-        )
-        self._make_value_label(info, self.video_url_var, wraplength=820, justify="left").grid(
-            row=3, column=1, sticky="nw", pady=4
-        )
-
-        tk.Label(info, text="当前已有审核结果：", bg=self.PANEL_BG, fg=self.FG).grid(
-            row=4, column=0, sticky="nw", pady=4
-        )
-        self._make_value_label(info, self.current_review_var).grid(
-            row=4, column=1, sticky="nw", pady=4
-        )
-
-        tk.Label(info, text="当前已有原因：", bg=self.PANEL_BG, fg=self.FG).grid(
-            row=5, column=0, sticky="nw", pady=4
-        )
-        self._make_value_label(info, self.current_reason_var).grid(
-            row=5, column=1, sticky="nw", pady=4
-        )
-
-        tk.Label(info, text="进度：", bg=self.PANEL_BG, fg=self.FG).grid(
-            row=6, column=0, sticky="nw", pady=4
-        )
-        self._make_value_label(info, self.progress_var).grid(
-            row=6, column=1, sticky="nw", pady=4
-        )
-
-        action = tk.LabelFrame(
-            self.root,
-            text="操作区",
+        tk.Label(
+            info,
+            text="当前作品",
             bg=self.PANEL_BG,
             fg=self.FG,
-            padx=12,
-            pady=12,
-            bd=1,
-            relief="solid",
-        )
-        action.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 8))
-        action.columnconfigure(1, weight=1)
-
-        self._make_button(action, "打开当前视频", self.on_open_current).grid(
-            row=0, column=0, padx=(0, 8), pady=(0, 8), sticky="w"
-        )
-        self._make_button(action, "审核通过", self.on_pass).grid(
-            row=0, column=1, padx=(0, 8), pady=(0, 8), sticky="w"
-        )
-        self._make_button(action, "跳过当前行", self.on_skip).grid(
-            row=0, column=2, padx=(0, 8), pady=(0, 8), sticky="w"
-        )
-        self._make_button(action, "保存并退出", self.on_save_and_quit).grid(
-            row=0, column=3, pady=(0, 8), sticky="w"
-        )
-
-        tk.Label(action, text="不通过原因：", bg=self.PANEL_BG, fg=self.FG).grid(
-            row=1, column=0, sticky="w"
-        )
-
-        reason_choices = [""] + REASON_WHITELIST
-        self.reason_menu = tk.OptionMenu(action, self.reason_var, *reason_choices)
-        self.reason_menu.config(
-            bg="white",
-            fg="black",
-            activebackground="#eaeaea",
-            activeforeground="black",
-            relief="solid",
-            bd=1,
-            highlightthickness=0,
             anchor="w",
-            width=72,
+            font=("TkDefaultFont", 16, "bold"),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=22, pady=(16, 0))
+
+        row_banner = RoundedPanel(
+            info,
+            background=self.PANEL_BG,
+            surface="#f1edfa",
+            border="#f1edfa",
+            radius=20,
+            border_width=0,
+            padx=0,
+            pady=0,
         )
-        self.reason_menu["menu"].config(
-            bg="white",
-            fg="black",
-            activebackground="#eaeaea",
-            activeforeground="black",
+        row_banner.grid(
+            row=1, column=0, columnspan=2, sticky="ew", padx=22, pady=(10, 14)
         )
-        self.reason_menu.grid(row=1, column=1, columnspan=3, sticky="ew")
+        tk.Label(
+            row_banner,
+            textvariable=self.current_row_banner_var,
+            bg="#f1edfa",
+            fg=self.PRIMARY,
+            anchor="w",
+            font=("TkDefaultFont", 13, "bold"),
+        ).grid(row=0, column=0, sticky="w", padx=14, pady=10)
+
+        tk.Label(
+            info, text="视频 ID", bg=self.PANEL_BG, fg=self.MUTED,
+            anchor="w", font=("TkDefaultFont", 10),
+        ).grid(row=2, column=0, sticky="w", padx=(22, 14), pady=(0, 4))
+        self._make_value_label(info, self.video_id_var, font=("TkDefaultFont", 13, "bold")).grid(
+            row=3, column=0, sticky="w", padx=(22, 24), pady=(0, 10)
+        )
+        tk.Label(
+            info, text="平台", bg=self.PANEL_BG, fg=self.MUTED,
+            anchor="w", font=("TkDefaultFont", 10),
+        ).grid(row=2, column=1, sticky="w", padx=22, pady=(0, 4))
+        self._make_value_label(info, self.platform_var, font=("TkDefaultFont", 13, "bold")).grid(
+            row=3, column=1, sticky="w", padx=22, pady=(0, 10)
+        )
+
+        tk.Label(
+            info, text="视频链接", bg=self.PANEL_BG, fg=self.MUTED,
+            anchor="w", font=("TkDefaultFont", 10),
+        ).grid(row=4, column=0, sticky="w", padx=(22, 14), pady=(0, 4))
+        url_line = tk.Frame(info, bg=self.PANEL_BG)
+        url_line.grid(
+            row=5, column=0, columnspan=2, sticky="ew", padx=22, pady=(0, 12)
+        )
+        url_line.columnconfigure(0, weight=1)
+        self._make_value_label(
+            url_line, self.video_url_var, wraplength=570,
+            font=("TkDefaultFont", 11),
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 12))
+        self._make_button(url_line, "打开视频", self.on_open_current).grid(
+            row=0, column=1, sticky="e"
+        )
+
+        detail_row = tk.Frame(info, bg=self.PANEL_BG)
+        detail_row.grid(
+            row=6, column=0, columnspan=2, sticky="ew", padx=22, pady=(0, 10)
+        )
+        detail_row.columnconfigure(1, weight=1)
+        tk.Label(
+            detail_row, text="已有审核", bg=self.PANEL_BG, fg=self.MUTED,
+            font=("TkDefaultFont", 10),
+        ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+        self._make_value_label(detail_row, self.current_review_var, font=("TkDefaultFont", 11, "bold")).grid(
+            row=0, column=1, sticky="w"
+        )
+        tk.Label(
+            detail_row, text="已有原因", bg=self.PANEL_BG, fg=self.MUTED,
+            font=("TkDefaultFont", 10),
+        ).grid(row=1, column=0, sticky="nw", padx=(0, 12), pady=(8, 0))
+        self._make_value_label(
+            detail_row, self.current_reason_var, wraplength=560,
+            font=("TkDefaultFont", 11),
+        ).grid(row=1, column=1, sticky="w", pady=(8, 0))
+
+        progress_line = tk.Frame(info, bg=self.PANEL_BG)
+        progress_line.grid(
+            row=7, column=0, columnspan=2, sticky="ew", padx=22, pady=(2, 16)
+        )
+        progress_line.columnconfigure(0, weight=1)
+        tk.Label(
+            progress_line, textvariable=self.progress_var, bg=self.PANEL_BG,
+            fg=self.MUTED, anchor="w", font=("TkDefaultFont", 10),
+        ).grid(row=0, column=0, sticky="w")
+        self.review_progress = tk.Canvas(progress_line, height=8, bg=self.PANEL_BG,
+                                         bd=0, highlightthickness=0)
+        self.review_progress.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        self.review_progress.bind("<Configure>", self._draw_progress)
+        self.review_progress_value.trace_add("write", self._draw_progress)
+
+        action = RoundedPanel(
+            main_area,
+            background=self.BG,
+            surface=self.PANEL_BG,
+            border=self.BORDER,
+            radius=34,
+            padx=0,
+            pady=0,
+        )
+        action.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
+        action.columnconfigure(0, weight=1)
+        action.columnconfigure(1, weight=1)
 
         tk.Label(
             action,
-            text="提示：选择一个不通过原因后，将自动判定为“审核不通过”并跳转下一条。",
+            text="审核结论",
             bg=self.PANEL_BG,
-            fg="#666666",
+            fg=self.FG,
             anchor="w",
-        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(8, 0))
+            font=("TkDefaultFont", 16, "bold"),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=22, pady=(16, 0))
+        tk.Label(
+            action,
+            text="确认作品内容后，选择审核结论。",
+            bg=self.PANEL_BG,
+            fg=self.MUTED,
+            anchor="w",
+            font=("TkDefaultFont", 10),
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=22, pady=(5, 14))
+
+        self._make_button(
+            action, "审核通过", self.on_pass, kind="primary"
+        ).grid(
+            row=2, column=0, columnspan=2, sticky="ew", padx=22, pady=(0, 14)
+        )
+
+        tk.Label(
+            action,
+            text="不通过原因",
+            bg=self.PANEL_BG,
+            fg=self.MUTED,
+            anchor="w",
+            font=("TkDefaultFont", 10, "bold"),
+        ).grid(row=3, column=0, columnspan=2, sticky="w", padx=22, pady=(0, 7))
+
+        self.reason_picker = ttk.Button(
+            action, text="选择原因…", command=self._choose_reason,
+            style="Review.Picker.TButton", cursor="pointinghand",
+        )
+        self.reason_picker.grid(row=4, column=0, columnspan=2, sticky="ew", padx=22)
+
+        tk.Label(
+            action,
+            text="选择原因后会自动保存，并进入下一条。",
+            bg=self.PANEL_BG,
+            fg=self.MUTED,
+            anchor="w",
+            justify="left",
+            wraplength=350,
+            font=("TkDefaultFont", 10),
+        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=22, pady=(8, 14))
+
+        tk.Frame(action, height=1, bg=self.BORDER).grid(
+            row=6, column=0, columnspan=2, sticky="ew", padx=22, pady=(0, 14)
+        )
+        self._make_button(action, "跳过", self.on_skip).grid(
+            row=7, column=0, sticky="ew", padx=(22, 5), pady=(0, 16)
+        )
+        self._make_button(action, "保存并退出", self.on_save_and_quit).grid(
+            row=7, column=1, sticky="ew", padx=(5, 22), pady=(0, 16)
+        )
 
         self.reason_var.trace_add("write", self.on_reason_selected)
 
-        bottom = tk.Frame(self.root, bg=self.BG, padx=12, pady=12)
-        bottom.grid(row=5, column=0, sticky="ew")
-        bottom.columnconfigure(0, weight=1)
+        bottom = tk.Frame(self.root, bg=self.BG)
+        bottom.grid(row=4, column=0, sticky="ew", padx=24, pady=(0, 10))
+        bottom.columnconfigure(1, weight=1)
+        tk.Frame(bottom, height=1, bg=self.BORDER).grid(
+            row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10)
+        )
 
+        tk.Label(
+            bottom,
+            text="状态",
+            bg=self.BG,
+            fg=self.PRIMARY,
+            font=("TkDefaultFont", 10, "bold"),
+        ).grid(row=1, column=0, sticky="w", padx=(0, 10))
         tk.Label(
             bottom,
             textvariable=self.status_var,
             bg=self.BG,
-            fg="#333333",
+            fg=self.FG,
             anchor="w",
-        ).grid(row=0, column=0, sticky="w")
-    #点“选择文件”后弹出文件选择框，并把选中的路径显示到界面上。
+            font=("TkDefaultFont", 10),
+        ).grid(row=1, column=1, sticky="ew")
+
+    def _choose_reason(self):
+        action = self.reason_picker.master
+        panel = RoundedPanel(action, background=self.BG, surface=self.PANEL_BG,
+                             border=self.BORDER, radius=34)
+        panel.place(x=0, y=0, relwidth=1, relheight=1)
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(1, weight=1)
+        tk.Label(panel, text="选择不通过原因", bg=self.PANEL_BG, fg=self.FG,
+                 font=("TkDefaultFont", 15, "bold")).grid(row=0, column=0, sticky="w", padx=20, pady=15)
+        canvas = tk.Canvas(panel, bg=self.PANEL_BG, bd=0, highlightthickness=0, width=1, height=1)
+        canvas.grid(row=1, column=0, sticky="nsew", padx=(12, 4), pady=(0, 5))
+        scrollbar = ttk.Scrollbar(panel, orient="vertical", command=canvas.yview,
+                                  style="Review.Vertical.TScrollbar")
+        scrollbar.grid(row=1, column=1, sticky="ns", padx=(0, 16), pady=(0, 5))
+        canvas.configure(yscrollcommand=scrollbar.set)
+        choices = tk.Frame(canvas, bg=self.PANEL_BG)
+        list_window = canvas.create_window(0, 0, anchor="nw", window=choices)
+        choices.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
+
+        def dismiss():
+            panel.destroy()
+            self.reason_picker.focus_set()
+
+        def select(reason):
+            dismiss()
+            self.reason_var.set(reason)
+
+        def scroll(event):
+            if event.num == 4:
+                units = -1
+            elif event.num == 5:
+                units = 1
+            else:
+                divisor = 120 if self.root.tk.call("tk", "windowingsystem") == "win32" else 1
+                units = -int(event.delta / divisor)
+            canvas.yview_scroll(units, "units")
+            return "break"
+
+        labels = []
+
+        def move_focus(index, offset):
+            labels[max(0, min(index + offset, len(labels) - 1))].focus_set()
+            return "break"
+
+        def show_row(row):
+            row.configure(bg="#eee7fa")
+            top = canvas.canvasy(0)
+            bottom = top + canvas.winfo_height()
+            start = row.winfo_y()
+            end = start + row.winfo_height()
+            total = max(1, choices.winfo_height())
+            if start < top:
+                canvas.yview_moveto(start / total)
+            elif end > bottom:
+                canvas.yview_moveto((end - canvas.winfo_height()) / total)
+
+        for index, reason in enumerate(REASON_WHITELIST):
+            row = tk.Label(
+                choices, text=reason, anchor="w", justify="left", bg=self.PANEL_BG,
+                fg=self.FG, font=("TkDefaultFont", 11), padx=12, pady=7,
+                wraplength=470, cursor="pointinghand", takefocus=True,
+            )
+            row.pack(fill="x", pady=1)
+            row.bind("<ButtonRelease-1>", lambda _, value=reason: select(value))
+            row.bind("<Return>", lambda _, value=reason: select(value))
+            row.bind("<space>", lambda _, value=reason: select(value))
+            row.bind("<Up>", lambda _, n=index: move_focus(n, -1))
+            row.bind("<Down>", lambda _, n=index: move_focus(n, 1))
+            row.bind("<FocusIn>", lambda _, widget=row: show_row(widget))
+            row.bind("<FocusOut>", lambda _, widget=row: widget.configure(bg=self.PANEL_BG))
+            row.bind("<Enter>", lambda _, widget=row: widget.configure(bg="#eee7fa"))
+            row.bind("<Leave>", lambda _, widget=row: widget.configure(
+                bg="#eee7fa" if panel.focus_get() == widget else self.PANEL_BG))
+            labels.append(row)
+
+        def resize(event):
+            canvas.itemconfigure(list_window, width=event.width)
+            for row in labels:
+                row.configure(wraplength=max(1, event.width - 24))
+
+        canvas.bind("<Configure>", resize)
+        cancel = self._make_button(panel, "取消", dismiss)
+        cancel.grid(row=0, column=0, columnspan=2, sticky="e", padx=20, pady=10)
+        tk.Label(panel, text="选中后自动保存并进入下一条", fg=self.MUTED,
+                 bg=self.PANEL_BG, font=("TkDefaultFont", 10)).grid(
+                     row=2, column=0, sticky="w", padx=20, pady=(5, 14))
+        for widget in [canvas, choices, cancel, scrollbar, *labels]:
+            widget.bindtags((str(panel), *widget.bindtags()))
+        panel.bind("<MouseWheel>", scroll)
+        if self.root.tk.call("tk", "windowingsystem") == "x11":
+            panel.bind("<Button-4>", scroll)
+            panel.bind("<Button-5>", scroll)
+        panel.bind("<Escape>", lambda _: dismiss())
+        panel.bind("<Button-1>", lambda e: dismiss() if e.widget == panel else None)
+        labels[-1].bind("<Tab>", lambda _: (cancel.focus_set(), "break")[1])
+        cancel.bind("<Shift-Tab>", lambda _: (labels[-1].focus_set(), "break")[1])
+        panel.grab_set()
+        cancel.focus_set()
+
+    def _draw_progress(self, *_):
+        canvas = self.review_progress
+        width = canvas.winfo_width()
+        canvas.delete("all")
+        if width <= 8:
+            return
+        canvas.create_line(4, 4, width - 4, 4, fill="#eee8f8", width=8, capstyle="round")
+        progress = self.review_progress_value.get() / 100
+        if progress > 0:
+            canvas.create_line(4, 4, 4 + (width - 8) * progress, 4,
+                               fill=self.PRIMARY, width=8, capstyle="round")
+
     def choose_file(self) -> None:
         file_path = filedialog.askopenfilename(
             title="选择 Excel 文件",
@@ -691,14 +1261,30 @@ class ReviewApp:
             return
 
         self.file_path_var.set(file_path)
-        self.selected_file_name_var.set("已选择文件：{0}".format(Path(file_path).name))
-        self.status_var.set("已选择 Excel 文件，请点击“加载并开始”。")
+        self.selected_file_name_var.set("当前文件：{0}".format(Path(file_path).name))
+        self.status_var.set("工作簿已选好，点击“开始审核”即可载入。")
         self.root.update_idletasks()
 
-        messagebox.showinfo(
-            "已选择文件",
-            "已选择：\n{0}\n\n请继续点击“加载并开始”。".format(file_path)
+    def refresh_review_stats(self) -> None:
+        if self.worksheet is None or self.header_row_idx is None or self.column_map is None:
+            return
+
+        stats = calculate_review_stats(
+            self.worksheet,
+            self.header_row_idx,
+            self.column_map,
         )
+        self.total_records_var.set(str(stats["total"]))
+        self.reviewed_records_var.set(str(stats["reviewed"]))
+        self.passed_records_var.set(str(stats["passed"]))
+        self.failed_records_var.set(str(stats["failed"]))
+
+        rate = (stats["passed"] / stats["total"] * 100) if stats["total"] else 0.0
+        self.pass_rate_var.set("{0:.1f}%".format(rate))
+        progress = (stats["reviewed"] / stats["total"] * 100) if stats["total"] else 0.0
+        self.review_progress_value.set(progress)
+        self.progress_var.set("已审核 {0} / {1} 条".format(stats["reviewed"], stats["total"]))
+
     #把用户填的“起始行”解析成数字，并校验是否合法。
     def parse_start_row(self) -> Optional[int]:
         text = self.start_row_var.get().strip()
@@ -745,6 +1331,7 @@ class ReviewApp:
             self.excel_path = excel_path
             self.header_row_idx = header_row_idx
             self.column_map = column_map
+            self.refresh_review_stats()
 
             next_row = get_next_unreviewed_row(
                 ws=self.worksheet,
@@ -786,15 +1373,13 @@ class ReviewApp:
         self.reason_var.set("")
         self._is_loading_reason = False
 
-        max_row = self.worksheet.max_row if self.worksheet is not None else 0
-        self.progress_var.set("当前 Excel 行：{0} / {1}".format(row.row_idx, max_row))
         self.current_row_banner_var.set(
             "当前行：{0}    视频ID：{1}".format(row.row_idx, row.video_id or "空")
         )
         self.status_var.set(
             "当前正在处理第 {0} 行，视频ID：{1}".format(row.row_idx, row.video_id or "空")
         )
-        self.root.title("视频审核助手（GUI 预览版） - 当前第 {0} 行".format(row.row_idx))
+        self.root.title("视频审核助手")
 
         self.root.update_idletasks()
 
@@ -811,7 +1396,7 @@ class ReviewApp:
         self.current_reason_var.set("-")
         self.progress_var.set("已完成或未加载")
         self.current_row_banner_var.set("当前行：-")
-        self.root.title("视频审核助手（GUI 预览版）")
+        self.root.title("视频审核助手")
 
         self._is_loading_reason = True
         self.reason_var.set("")
@@ -886,6 +1471,7 @@ class ReviewApp:
             )
 
             save_workbook(self.workbook, self.excel_path)
+            self.refresh_review_stats()
             logger.info(
                 "保存成功 | row=%s | review_result=%s | reason=%s",
                 current_row_idx,
@@ -959,6 +1545,13 @@ def main() -> int:
     setup_logging()
     root = tk.Tk()
     app = ReviewApp(root)
+    try:
+        from _video_review_macos import set_dock_icon
+    except ImportError:
+        pass
+    else:
+        if not set_dock_icon():
+            logger.warning("无法载入应用图标")
     root.mainloop()
     return 0
 

@@ -9,3 +9,6 @@ dist/
 *.xlsm
 assets/*.icns
 pass-rate-ui.patch
+
+# Local Python practice launcher; use review_excel_gui.py as the app entry point.
+/exercise.py
